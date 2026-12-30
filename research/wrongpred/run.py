@@ -16,6 +16,7 @@ keisho.handoff.session.load_session from the sealed predecessor run, so the
 KEISHO conditions are Keisho, not a reimplementation.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -584,6 +585,43 @@ def grade(patch, task, base, python, outdir, index):
 
 
 
+
+# ---------------------------------------------------------------- self bootstrap
+
+VOCAB_URL = 'https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken'
+VOCAB_SHA256 = '446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d'
+HOST_ENV = Path('/tmp/wp-hostenv')
+
+
+def ensure_tokenizer_asset():
+    """The pinned o200k_base asset the repository's tokenizer expects, hash checked."""
+    asset = REPO / '.cache/tokenizers/o200k_base.tiktoken'
+    if asset.is_file():
+        return
+    asset.parent.mkdir(parents=True, exist_ok=True)
+    tmp = asset.with_name('o200k_base.tiktoken.part')
+    urllib.request.urlretrieve(VOCAB_URL, tmp)
+    if hashlib.sha256(tmp.read_bytes()).hexdigest() != VOCAB_SHA256:
+        tmp.unlink()
+        raise SystemExit('tokenizer asset hash mismatch; refusing to use it')
+    tmp.replace(asset)
+
+
+def ensure_host_env(argv):
+    """Re-exec under a private venv that has the pinned tokenizer library."""
+    try:
+        import tiktoken  # noqa: F401
+        return
+    except ImportError:
+        pass
+    python = HOST_ENV / 'bin/python'
+    if not python.is_file():
+        print('[wp] creating a private python environment for tiktoken', file=sys.stderr, flush=True)
+        subprocess.run([sys.executable, '-m', 'venv', str(HOST_ENV)], check=True)
+        subprocess.run([str(python), '-m', 'pip', 'install', '-q', 'tiktoken==0.12.0'], check=True)
+    os.execv(str(python), [str(python), str(Path(__file__).resolve())] + list(argv))
+
+
 # ---------------------------------------------------------------- task preparation
 
 DATASET = 'princeton-nlp/SWE-bench_Verified'
@@ -742,7 +780,10 @@ def main():
         prepare(args.task, args.python)
         return
 
-    if args.mode == 'live' and not (Path(args.task) / 'instance.json').is_file():
+    ensure_host_env(sys.argv[1:])
+    ensure_tokenizer_asset()
+
+    if args.mode in ('live', 'rehearse') and not (Path(args.task) / 'instance.json').is_file():
         print('[wp] task environment missing, building it first (free)', file=sys.stderr, flush=True)
         prepare(args.task, args.python)
 
